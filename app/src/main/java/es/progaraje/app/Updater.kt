@@ -13,7 +13,7 @@ import java.net.URL
 object Updater {
 
     const val ACTION_STATUS = "es.progaraje.app.INSTALL_STATUS"
-    private const val BASE = "https://github.com/franciscoserranoadt/pro-garaje/releases/download/ultima/"
+    private const val BASE = "https://github.com/ProApks/pro-garaje/releases/download/ultima/"
 
     class Info(val code: Int, val name: String, val notes: String)
 
