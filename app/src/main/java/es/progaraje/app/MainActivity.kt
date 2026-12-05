@@ -4,7 +4,6 @@ import android.Manifest
 import android.annotation.SuppressLint
 import android.app.Activity
 import android.app.AlertDialog
-import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageInstaller
@@ -12,10 +11,8 @@ import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
-import android.os.Environment
 import android.os.Handler
 import android.os.Looper
-import android.provider.MediaStore
 import android.provider.Settings
 import android.view.View
 import android.webkit.JavascriptInterface
@@ -61,6 +58,8 @@ class MainActivity : Activity() {
 
         Reminders.schedule(this)
         handler.postDelayed({ checkUpdate(false) }, 5000)
+        // Copia automática semanal (si toca); la alarma diaria de los avisos también la intenta
+        handler.postDelayed({ Thread { if (Backup.maybeAuto(this)) js("PG.onBackup && PG.onBackup()") }.start() }, 8000)
     }
 
     override fun onResume() {
@@ -86,37 +85,59 @@ class MainActivity : Activity() {
 
     // ---------- Copia de seguridad ----------
 
+    private var outsideText: String? = null
+
     private fun exportFile(name: String, text: String): Boolean {
-        return try {
-            if (Build.VERSION.SDK_INT >= 29) {
-                val values = ContentValues().apply {
-                    put(MediaStore.Downloads.DISPLAY_NAME, name)
-                    put(MediaStore.Downloads.MIME_TYPE, "application/json")
-                    put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS)
-                }
-                val uri = contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values) ?: return false
-                contentResolver.openOutputStream(uri)?.use { it.write(text.toByteArray(Charsets.UTF_8)) } ?: return false
-            } else {
-                // Android 9 o anterior (pantallas de coche antiguas): guardar en Descargas con el permiso clásico.
-                if (checkSelfPermission(Manifest.permission.WRITE_EXTERNAL_STORAGE) != PackageManager.PERMISSION_GRANTED) {
-                    requestPermissions(arrayOf(Manifest.permission.WRITE_EXTERNAL_STORAGE), 2)
-                    toast("Da permiso de almacenamiento y vuelve a pulsar «Guardar copia»")
-                    return true
-                }
-                @Suppress("DEPRECATION")
-                val dir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
-                dir.mkdirs()
-                java.io.File(dir, name).writeText(text, Charsets.UTF_8)
-            }
-            true
+        if (!Backup.canWriteDownloads(this)) {
+            // Android 9 o anterior (pantallas de coche antiguas): hace falta el permiso clásico de almacenamiento
+            requestPermissions(arrayOf(Manifest.permission.WRITE_EXTERNAL_STORAGE), 2)
+            toast("Da permiso de almacenamiento y vuelve a pulsar el botón")
+            return true
+        }
+        return Backup.writeDownloads(this, name, text)
+    }
+
+    /** «Guardar en Drive…»: Android pregunta dónde guardar (Google Drive, Descargas, etc.). */
+    private fun saveOutside() {
+        val text = Backup.build(this, false)
+        if (text == null) { toast("Todavía no hay datos que guardar"); return }
+        outsideText = text
+        try {
+            val i = Intent(Intent.ACTION_CREATE_DOCUMENT)
+                .addCategory(Intent.CATEGORY_OPENABLE)
+                .setType("application/json")
+                .putExtra(Intent.EXTRA_TITLE, Backup.MANUAL_PREFIX + Backup.today() + ".json")
+            @Suppress("DEPRECATION")
+            startActivityForResult(i, 43)
         } catch (_: Exception) {
-            false
+            toast("No se pudo abrir el selector para guardar")
+        }
+    }
+
+    override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        if (requestCode == 3 && grantResults.isNotEmpty() && grantResults[0] == PackageManager.PERMISSION_GRANTED) {
+            Thread { Backup.maybeAuto(this); js("PG.onBackup && PG.onBackup()") }.start()
         }
     }
 
     @Deprecated("Deprecated in Java")
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         super.onActivityResult(requestCode, resultCode, data)
+        if (requestCode == 43) {
+            val uri = data?.data
+            val text = outsideText
+            outsideText = null
+            if (resultCode != RESULT_OK || uri == null || text == null) return
+            try {
+                contentResolver.openOutputStream(uri, "wt")?.use { it.write(text.toByteArray(Charsets.UTF_8)) } ?: throw Exception()
+                Backup.markOutside(this)
+                js("PG.onBackup && PG.onBackup('fuera')")
+            } catch (_: Exception) {
+                toast("No se pudo guardar la copia ahí")
+            }
+            return
+        }
         if (requestCode == 42 && resultCode == RESULT_OK) {
             val uri = data?.data ?: return
             try {
@@ -240,6 +261,36 @@ class MainActivity : Activity() {
 
         @JavascriptInterface
         fun exportBackup(name: String, text: String): Boolean = exportFile(name, text)
+
+        /** Datos de las otras apps Pro (leídos del Código Pro) para meterlos en las copias. */
+        @JavascriptInterface
+        fun saveOtras(json: String) = Backup.saveOtras(this@MainActivity, json)
+
+        @JavascriptInterface
+        fun backupInfo(): String = Backup.info(this@MainActivity)
+
+        @JavascriptInterface
+        fun setAutoBackup(on: Boolean) {
+            Backup.setAuto(this@MainActivity, on)
+            if (on && !Backup.canWriteDownloads(this@MainActivity)) {
+                runOnUiThread { requestPermissions(arrayOf(Manifest.permission.WRITE_EXTERNAL_STORAGE), 3) }
+            } else if (on) {
+                Thread { if (Backup.maybeAuto(this@MainActivity)) js("PG.onBackup && PG.onBackup()") }.start()
+            }
+        }
+
+        /** «Hacer copia ahora»: nombre del archivo guardado en Descargas, "perm" si falta el permiso o "" si falló. */
+        @JavascriptInterface
+        fun backupNow(): String {
+            if (!Backup.canWriteDownloads(this@MainActivity)) {
+                runOnUiThread { requestPermissions(arrayOf(Manifest.permission.WRITE_EXTERNAL_STORAGE), 2) }
+                return "perm"
+            }
+            return Backup.manual(this@MainActivity)
+        }
+
+        @JavascriptInterface
+        fun saveOutside() = runOnUiThread { this@MainActivity.saveOutside() }
 
         @JavascriptInterface
         fun importBackup() = runOnUiThread {

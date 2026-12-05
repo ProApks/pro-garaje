@@ -171,6 +171,113 @@
     return true;
   }
 
+  /* ---------- Copias de seguridad: datos de las otras apps Pro ----------
+     Las copias llevan Pro Garaje entero y, además, lo que las otras apps Pro comparten con el
+     Código Pro (memorias de Pro Radio, favoritos y ajustes de Pro Maps, tema y botones de
+     Pro Inicio, ajustes de Pro OBD). Se lee de ntfy como mucho una vez al día y se guarda aquí
+     y en Android (Backup.kt) para que la copia automática semanal lo incluya. No toca prosync.js. */
+  var OTRAS = ['radio', 'maps', 'inicio', 'obd'];
+  var NOM_OTRAS = { radio: 'Pro Radio', maps: 'Pro Maps', inicio: 'Pro Inicio', obd: 'Pro OBD' };
+  var QUE_OTRAS = { radio: 'memorias y favoritas', maps: 'favoritos, Casa/Trabajo y ajustes', inicio: 'tema, botones y mensajes', obd: 'ajustes y averías' };
+  var NTFY = 'https://ntfy.sh/';
+  var PSN = window.ProSync || null;
+  var otras = {};
+  try { otras = JSON.parse(localStorage.getItem('progaraje.otras') || '{}') || {}; } catch (e) { otras = {}; }
+  var cpPend = {}, cpN = 0;
+  (function () {   // las respuestas de ProSync.req vuelven por window.__psr: las nuestras empiezan por «pgb»
+    var orig = window.__psr;
+    window.__psr = function (id, ok, st, txt) {
+      if (String(id).indexOf('pgb') === 0) { var f = cpPend[id]; delete cpPend[id]; if (f) f({ ok: !!ok, code: st, text: txt || '' }); return; }
+      if (orig) return orig.apply(this, arguments);
+    };
+  })();
+  function cpReq(method, url, body) {
+    return new Promise(function (res, rej) {
+      if (!PSN || !PSN.req) return rej(new Error('sin app'));
+      var id = 'pgb' + (++cpN); cpPend[id] = res;
+      PSN.req(id, method, url, body == null ? null : body);
+      setTimeout(function () { if (cpPend[id]) { delete cpPend[id]; rej(new Error('tiempo agotado')); } }, 45000);
+    });
+  }
+  function psBloqueado() { try { return Date.now() < JSON.parse(localStorage.getItem('ps_block') || '0'); } catch (e) { return false; } }
+  /** Lo último de un canal del Código Pro: {t, d} o null (mismo formato que prosync.js) */
+  function leerCanal(app) {
+    return cpReq('GET', NTFY + PSN.topic(app) + '/json?poll=1&since=12h').then(function (r) {
+      if (!r.ok) throw new Error('error ' + r.code);
+      var parts = {};
+      (r.text || '').split('\n').forEach(function (line) {
+        if (!line) return;
+        try {
+          var m = JSON.parse(line); if (m.event !== 'message') return;
+          var o = JSON.parse(m.message); if (o.ps !== 1) return;
+          var k = o.s || String(o.t);
+          var q = parts[k] = parts[k] || { t: o.t, n: o.n, got: {}, at: 0 };
+          q.got[o.i] = o.d; q.at = Math.max(q.at, m.time || 0);
+        } catch (e) { }
+      });
+      var keys = Object.keys(parts).sort(function (a, b) { return (parts[b].t - parts[a].t) || (parts[b].at - parts[a].at); });
+      for (var j = 0; j < keys.length; j++) {
+        var q = parts[keys[j]], txt = '', full = true;
+        for (var i = 0; i < q.n; i++) { if (q.got[i] == null) { full = false; break; } txt += q.got[i]; }
+        if (!full) continue;
+        var plain = PSN.dec(txt); if (!plain) continue;
+        try { var d = JSON.parse(plain); return { t: d.t || q.t, d: d.d }; } catch (e) { }
+      }
+      return null;
+    });
+  }
+  /** Lee los canales de las otras apps. Si un canal está vacío (ntfy borra a las 12 h) se queda lo último que se leyó. */
+  function leerOtras(forzar) {
+    if (!PSN || !window.PS || !PS.linked() || psBloqueado()) return Promise.resolve(false);
+    var ult = +(localStorage.getItem('progaraje.otrasT') || 0);
+    if (!forzar && Date.now() - ult < 20 * 3600e3) return Promise.resolve(false);
+    var chain = Promise.resolve(), cambio = false;
+    OTRAS.forEach(function (app) {
+      chain = chain.then(function () {
+        return leerCanal(app).then(function (r) {
+          if (r && r.d != null && (!otras[app] || r.t >= otras[app].t)) { otras[app] = { t: r.t, d: r.d }; cambio = true; }
+        }).catch(function () { });
+      });
+    });
+    return chain.then(function () {
+      try { localStorage.setItem('progaraje.otrasT', String(Date.now())); } catch (e) { }
+      if (cambio) {
+        var txt = JSON.stringify(otras);
+        try { localStorage.setItem('progaraje.otras', txt); } catch (e) { }
+        try { if (A && A.saveOtras) A.saveOtras(txt); } catch (e) { }
+      }
+      return cambio;
+    });
+  }
+  /** Devuelve a una app Pro sus datos de una copia: se publican como un cambio nuevo en su canal. */
+  function devolverCanal(app, d) {
+    if (psBloqueado()) return Promise.resolve(false);
+    var t = Date.now();
+    var txt = PSN.enc(JSON.stringify({ t: t, d: d }));
+    if (!txt) return Promise.resolve(false);
+    var CH = 2400, n = Math.ceil(txt.length / CH), sig = t + ':' + txt.length, chain = Promise.resolve(true);
+    for (var i = 0; i < n; i++) (function (i) {
+      chain = chain.then(function (ok) {
+        if (!ok) return false;
+        var m = JSON.stringify({ ps: 1, t: t, s: sig, i: i, n: n, d: txt.slice(i * CH, (i + 1) * CH) });
+        return cpReq('POST', NTFY + PSN.topic(app), m).then(function (r) {
+          if (r.code === 429) { try { localStorage.setItem('ps_block', JSON.stringify(Date.now() + 3600e3)); } catch (e) { } }
+          return r.ok;
+        });
+      });
+    })(i);
+    return chain.catch(function () { return false; });
+  }
+  function infoCopias() {
+    var def = { on: true, last: 0, kind: '', autoLast: 0, outside: 0, needsPerm: false };
+    try { if (A && A.backupInfo) return Object.assign(def, JSON.parse(A.backupInfo())); } catch (e) { }
+    try { return Object.assign(def, JSON.parse(localStorage.getItem('progaraje.demoCopias') || '{}')); } catch (e) { return def; }
+  }
+  function haceDias(t) {
+    var d = Math.floor((hoy0() - new Date(new Date(t).setHours(0, 0, 0, 0))) / DAY);
+    return d <= 0 ? 'hoy' : d === 1 ? 'ayer' : 'hace ' + d + ' días';
+  }
+
   /* ---------- Utilidades ---------- */
   function uid() { return Date.now().toString(36) + Math.random().toString(36).slice(2, 6); }
   function hoyISO() { var d = new Date(); return iso(d); }
@@ -396,7 +503,7 @@
     var cm = consumoMedio();
     var urg = ordenados().filter(function (it) { return it.on; });
     var malos = urg.filter(function (it) { var s = estado(it).st; return s === 'late' || s === 'soon'; }).length;
-    var h = '<div class="cols"><div>' +
+    var h = avisoCopia() + '<div class="cols"><div>' +
       '<div class="card car"><div class="name">' + esc(c.brand + ' ' + c.model) + '</div>' +
       (c.plate ? '<span class="plate">' + esc(c.plate) + '</span>' : '<button class="link" data-act="coche">+ Añadir matrícula</button>') +
       '<div class="km">' + (kh ? n0(kh) + ' <small>km' + (kmObd() && kh === Math.round(kmObd()) ? ' (Pro OBD)' : u && u.d !== hoyISO() ? ' (aprox.)' : '') + '</small>' : '<small>Pon los km del coche</small>') + '</div>' +
@@ -410,6 +517,18 @@
       '<button class="link" data-tab="mant">Ver todo</button></h3>' +
       urg.slice(0, 5).map(itemHTML).join('') + '</div></div></div>';
     $('#v-inicio').innerHTML = h;
+  }
+
+  /** Aviso para guardar una copia fuera del móvil (Drive) si hace más de 30 días o nunca. */
+  function avisoCopia() {
+    var ic = infoCopias();
+    if (!ic.on || !tieneDatos(D)) return '';
+    var luego = +(localStorage.getItem('progaraje.copiaLuego') || 0);
+    if (Date.now() < luego || Date.now() - ic.outside < 30 * DAY) return '';
+    return '<div class="card aviso-copia"><div class="ac-t">🛟 <b>Guarda una copia fuera del móvil</b></div>' +
+      '<div class="small muted">' + (ic.outside ? 'La última fue ' + haceDias(ic.outside) + '. ' : '') +
+      'Si pierdes el móvil, tus repostajes y avisos se pierden con él. Guárdala en Google Drive: es un momento.</div>' +
+      '<div class="grid2" style="margin-top:10px"><button class="btn pri" data-act="fuera">☁️ Guardar en Drive</button><button class="btn" data-act="luego">Ahora no</button></div></div>';
   }
 
   function pMant() {
@@ -549,9 +668,7 @@
       '<div class="small muted" style="margin:10px 2px 0">En Xiaomi, para que los avisos lleguen con la app cerrada: mantén pulsado el icono de Pro Garaje → <b>Información de la app</b> → <b>Ahorro de batería</b> → <b>Sin restricciones</b>, y activa <b>Inicio automático</b>.</div></div>' +
       '</div><div>' +
       '<div class="card"><h3><span>📲 Móvil y coche</span></h3><div id="psHold"></div></div>' +
-      '<div class="card"><h3><span>💾 Copia de seguridad</span></h3>' +
-      '<div class="small muted" style="margin:0 2px 10px">Tus datos se guardan en este aparato (y en el otro si los vinculas). Haz una copia de vez en cuando (se guarda en la carpeta <b>Descargas</b>) y súbela a Drive o mándatela por WhatsApp.</div>' +
-      '<div class="grid2"><button class="btn" data-act="exportar">📤 Guardar copia</button><button class="btn" data-act="importar">📥 Restaurar</button></div></div>' +
+      tarjetaCopias() +
       '<div class="card"><h3><span>ℹ️ La app</span></h3>' + fila('Versión', 'v' + esc(ver)) +
       '<button class="btn full" style="margin-top:8px" data-act="update">🔄 Buscar actualización</button></div>' +
       '</div></div>';
@@ -564,7 +681,30 @@
         guardar();
       };
     });
+    var sw = $('#swAuto');
+    if (sw) sw.onchange = function () {
+      var on = this.checked;
+      if (A && A.setAutoBackup) A.setAutoBackup(on); else demoCopias({ on: on });
+      toast(on ? 'Copia automática activada' : 'Copia automática apagada'); setTimeout(pintar, 400);
+    };
     $('#selHora').onchange = function () { D.set.hour = +this.value; guardar(); toast('Avisos a las ' + pad(D.set.hour) + ':00'); };
+  }
+  function tarjetaCopias() {
+    var ic = infoCopias();
+    var tipo = { auto: 'automática', manual: 'hecha a mano', fuera: 'guardada fuera' }[ic.kind] || '';
+    var incl = OTRAS.filter(function (a) { return otras[a]; }).map(function (a) { return NOM_OTRAS[a]; });
+    var linked = window.PS && PS.linked();
+    return '<div class="card"><h3><span>🛟 Copias de seguridad</span></h3>' +
+      interruptor('swAuto', 'Copia automática cada semana', ic.on) +
+      '<div class="small muted" style="margin:-4px 2px 6px">Se guarda sola en la carpeta <b>Descargas</b> y se quedan las 8 últimas. En la pantalla del coche viene apagada: con la del móvil basta.</div>' +
+      (ic.needsPerm ? '<div class="set-row" style="color:var(--red)"><span>Falta el permiso de almacenamiento</span><button class="btn red" data-act="permCopia">Dar permiso</button></div>' : '') +
+      fila('Última copia', ic.last ? fmtFc(iso(new Date(ic.last))) + (tipo ? ' · ' + tipo : '') : 'Ninguna todavía') +
+      fila('Fuera del móvil', ic.outside ? haceDias(ic.outside) : '<span style="color:var(--amber)">Nunca</span>') +
+      '<div class="small muted" style="margin:8px 2px 10px">Lleva todo Pro Garaje' +
+      (incl.length ? ' y también: <b>' + incl.join(', ') + '</b> (lo que comparten por el Código Pro).' :
+        linked ? '. En cuanto las lea, también tus otras apps Pro (radio, mapas, inicio y OBD).' : '. Si vinculas el Código Pro, también lleva lo de tus otras apps Pro.') + '</div>' +
+      '<div class="grid2"><button class="btn pri" data-act="copiaAhora">🛟 Hacer copia ahora</button><button class="btn" data-act="fuera">☁️ Guardar en Drive…</button></div>' +
+      '<button class="btn ghost full" style="margin-top:10px" data-act="importar">📥 Restaurar una copia…</button></div>';
   }
   function fila(a, b) { return '<div class="set-row"><span class="muted">' + a + '</span><span>' + b + '</span></div>'; }
 
@@ -810,6 +950,31 @@
   }
 
   /* ----- Copia de seguridad ----- */
+  function demoCopias(o) {   // solo en el navegador (pruebas)
+    var c = infoCopias(); Object.assign(c, o);
+    try { localStorage.setItem('progaraje.demoCopias', JSON.stringify(c)); } catch (e) { }
+  }
+  function conOtras(fn) {   // lee lo último de las otras apps (máx. 20 s) y luego hace la copia
+    if (!window.PS || !PS.linked()) return fn();
+    toast('Preparando la copia…');
+    var hecho = false, go = function () { if (!hecho) { hecho = true; fn(); } };
+    leerOtras(true).then(go, go); setTimeout(go, 20000);
+  }
+  function copiaAhora() {
+    conOtras(function () {
+      if (!A || !A.backupNow) { demoCopias({ last: Date.now(), kind: 'manual' }); toast('Copia guardada (prueba)'); pintar(); return; }
+      var r = ''; try { r = A.backupNow(); } catch (e) { }
+      if (r === 'perm') return;
+      toast(r ? '✅ Copia guardada en Descargas: ' + r : 'No se pudo guardar la copia');
+      pintar();
+    });
+  }
+  function guardarFuera() {
+    conOtras(function () {
+      if (A && A.saveOutside) A.saveOutside();
+      else { demoCopias({ outside: Date.now(), last: Date.now(), kind: 'fuera' }); toast('Copia guardada fuera (prueba)'); pintar(); }
+    });
+  }
   function exportar() {
     var txt = JSON.stringify(D, null, 1), name = 'ProGaraje-copia-' + hoyISO() + '.json';
     if (A && A.exportBackup) {
@@ -818,6 +983,76 @@
     } else {
       var a = document.createElement('a'); a.href = 'data:application/json,' + encodeURIComponent(txt); a.download = name; a.click();
     }
+  }
+
+  /** Abre una copia (nueva con «garaje» y «otras», o antigua solo con los datos de Pro Garaje) */
+  function leerCopia(txt) {
+    var o = JSON.parse(txt);
+    if (o && o.tipo === 'ProGaraje-copia' && o.garaje && o.garaje.car) return { g: o.garaje, otras: o.otras || {}, fecha: o.fecha || 0 };
+    if (o && o.car && o.items) return { g: o, otras: {}, fecha: 0 };
+    throw new Error('no es copia');
+  }
+  function fRestaurar(txt) {
+    var c;
+    try { c = leerCopia(txt); } catch (e) { toast('Ese archivo no es una copia de Pro Garaje'); return; }
+    var g = c.g, apps = OTRAS.filter(function (a) { return c.otras[a] && c.otras[a].d != null; });
+    var linked = window.PS && PS.linked() && PSN;
+    var vacio = !tieneDatos(D);
+    var h = '<h2>🛟 Restaurar copia' + (c.fecha ? ' del ' + fmtFc(iso(new Date(c.fecha))) : '') + '<button class="x">✕</button></h2>' +
+      '<div class="card" style="margin:0 0 10px"><b>🚗 Pro Garaje</b><div class="small muted" style="margin-top:4px">' +
+      plural((g.fuel || []).length, 'repostaje', 'repostajes') + ' y ' + plural((g.services || []).length, 'apunte', 'apuntes') + ' de taller.<br>' +
+      'Se juntan con lo que tienes: <b>no se borra nada</b> de lo actual y vuelve lo que faltaba.</div></div>';
+    if (apps.length) {
+      h += '<div class="card" style="margin:0 0 10px"><b>📲 Tus otras apps Pro</b><div class="small muted" style="margin-top:4px">' +
+        apps.map(function (a) { return '<b>' + NOM_OTRAS[a] + '</b>: ' + QUE_OTRAS[a]; }).join('<br>') + '</div>';
+      if (linked) h += interruptor('rOtras', 'Devolverles también sus datos', vacio) +
+        '<div class="small" style="color:var(--amber)">⚠️ En esas apps, lo que cambiaste después de la copia se sustituye por lo de la copia. Se ponen al día al abrirlas (en el móvil y en el coche).</div>';
+      else h += '<div class="small" style="color:var(--amber);margin-top:6px">Para devolverles sus datos, vincula primero el Código Pro (Ajustes → Móvil y coche) y vuelve a restaurar.</div>';
+      h += '</div>';
+    }
+    h += '<div class="btns"><button class="btn" id="rNo">Cancelar</button><button class="btn pri" id="rSi">Restaurar</button></div>';
+    abrir(h);
+    $('#rNo').onclick = cerrar;
+    $('#rSi').onclick = function () {
+      var conOtrasApps = linked && chk('rOtras');
+      cerrar();
+      var n = restaurarGaraje(g);
+      toast(n > 0 ? '✅ Copia restaurada: ' + plural(n, 'apunte recuperado', 'apuntes recuperados') : '✅ Copia restaurada: no faltaba ningún apunte');
+      if (conOtrasApps) {
+        var chain = Promise.resolve(0);
+        apps.forEach(function (a) { chain = chain.then(function (ok) { return devolverCanal(a, c.otras[a].d).then(function (r) { return ok + (r ? 1 : 0); }); }); });
+        chain.then(function (ok) {
+          toast(ok === apps.length ? '📲 Enviado a ' + apps.map(function (a) { return NOM_OTRAS[a]; }).join(', ') + ': se ponen al día al abrirlas'
+            : psBloqueado() ? 'Demasiados envíos hoy: vuelve a restaurar dentro de una hora' : 'No se pudo enviar a todas las apps. ¿Tienes internet?');
+        });
+      }
+    };
+  }
+  /** Junta la copia con lo actual. Devuelve cuántos repostajes/apuntes han vuelto. */
+  function restaurarGaraje(g) {
+    var o = JSON.parse(JSON.stringify(g)), now = Date.now();
+    var base = nuevo();
+    o.car = Object.assign(base.car, o.car || {}); o.set = Object.assign(base.set, o.set || {});
+    LISTAS.forEach(function (l) { o[l] = o[l] || []; });
+    var om = o.meta || {};
+    // si lo actual nunca se ha tocado, manda la copia
+    o.meta = { carU: om.carU || (D.meta.carU ? 0 : 1), setU: om.setU || (D.meta.setU ? 0 : 1), del: {} };
+    var antes = D.fuel.length + D.services.length;
+    LISTAS.forEach(function (l) {
+      var hay = {}; D[l].forEach(function (r) { hay[r.id] = r; });
+      o[l].forEach(function (r) {
+        var cur = hay[r.id];
+        if (!cur) { r.u = now; delete D.meta.del[r.id]; }        // lo que faltaba (aunque se hubiera borrado) vuelve
+        else if (!cur.u && !r.u) r.u = 1;                        // ninguno tiene fecha de cambio: manda la copia
+      });
+    });
+    var M = mezclar(D, o);
+    D = M;
+    var b2 = nuevo();
+    D.car = Object.assign(b2.car, D.car || {}); D.set = Object.assign(b2.set, D.set || {});
+    D.items = D.items || b2.items; D.services = D.services || []; D.fuel = D.fuel || [];
+    guardar(); pintar();
+    return D.fuel.length + D.services.length - antes;
   }
 
   /* =================================================================
@@ -843,6 +1078,10 @@
       case 'probar': if (A) A.testNotification(); else toast('Solo en el móvil'); return;
       case 'permNotif': if (A) A.openNotificationSettings(); return;
       case 'exportar': return exportar();
+      case 'copiaAhora': return copiaAhora();
+      case 'fuera': return guardarFuera();
+      case 'luego': try { localStorage.setItem('progaraje.copiaLuego', String(Date.now() + 7 * DAY)); } catch (e) { } pintar(); return;
+      case 'permCopia': if (A && A.setAutoBackup) A.setAutoBackup(true); return;
       case 'importar': if (A) A.importBackup(); return;
       case 'update': if (A) A.checkUpdate(); return;
     }
@@ -857,13 +1096,11 @@
       return false;
     },
     onResume: function () { pintar(); enviarAvisos(); if (window.PS) PS.resume(); },
-    onImport: function (txt) {
-      try {
-        var o = JSON.parse(txt);
-        if (!o || !o.car || !o.items) throw 0;
-        if (!confirm('¿Restaurar esta copia? Se sustituirán los datos actuales (' + (o.fuel || []).length + ' repostajes, ' + (o.services || []).length + ' apuntes de taller).')) return;
-        D = o; guardar(); cargar(); pintar(); toast('Copia restaurada');
-      } catch (e) { toast('Ese archivo no es una copia de Pro Garaje'); }
+    onImport: function (txt) { fRestaurar(txt); },
+    onBackup: function (k) {
+      if (k === 'fuera') { try { localStorage.removeItem('progaraje.copiaLuego'); } catch (e) { } toast('✅ Copia guardada fuera del móvil'); }
+      else toast('🛟 Copia semanal guardada en Descargas');
+      pintar();
     }
   };
 
@@ -875,6 +1112,8 @@
   var itv0 = D.items.filter(function (i) { return i.kind === 'itv'; })[0];
   if (itv0 && D.car.regDate) itv0.everyMonths = intervaloITV();
   reloj(); setInterval(reloj, 15000);
+  setTimeout(function () { leerOtras(false); }, 20000);
+  setInterval(function () { if (!document.hidden) leerOtras(false); }, 3600e3);
   irA('inicio');
   enviarAvisos();
 })();

@@ -159,3 +159,7 @@ header h1 { margin: 0; font-size: 24px; font-weight: 700; letter-spacing: -.3px;
   .item .ic { width: 40px; height: 40px; font-size: 21px; }
   .chart { height: 160px; }
 }
+
+/* Aviso de copia de seguridad fuera del móvil (Inicio) */
+.aviso-copia { border-color: rgba(255, 184, 77, .45); background: linear-gradient(135deg, rgba(255, 184, 77, .10), rgba(62, 231, 255, .05)), var(--panel); }
+.aviso-copia .ac-t { font-size: 15.5px; margin-bottom: 4px; }

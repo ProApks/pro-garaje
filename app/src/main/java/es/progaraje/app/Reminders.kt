@@ -153,6 +153,7 @@ object Reminders {
             try {
                 check(context)
             } finally {
+                try { Backup.maybeAuto(context) } catch (_: Exception) { }
                 schedule(context)
             }
         }

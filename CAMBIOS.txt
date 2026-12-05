@@ -1,2 +1,4 @@
-Las actualizaciones se descargan ahora desde la nueva casa de las apps Pro en GitHub (ProApks). No cambia nada al usar la app: tus datos y ajustes siguen igual.
-Código Pro: si el servidor de sincronización avisa de «demasiados envíos», la app espera una hora antes de volver a intentarlo, en vez de insistir.
+Copias de seguridad automáticas: cada semana se guarda sola una copia en Descargas (se quedan las 8 últimas). En la pantalla del coche viene apagada.
+Las copias llevan también lo de tus otras apps Pro: memorias de Pro Radio, favoritos de Pro Maps, tema de Pro Inicio y ajustes de Pro OBD.
+Nuevo botón «Guardar en Drive» y aviso una vez al mes para tener una copia fuera del móvil.
+Restaurar ya no borra nada: junta la copia con lo que tienes y recupera lo que faltaba. Puede devolver también sus datos a las otras apps Pro.
